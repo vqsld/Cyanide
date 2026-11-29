@@ -7928,6 +7928,110 @@ static NSDictionary *settings_battery_props_springboard_locked(void)
     return result;
 }
 
+
+// ---------------------------------------------------------------------------
+// ChargerProbe: dump every charger-related IORegistry node through the open
+// SpringBoard session — the same read path as
+// settings_battery_props_springboard_locked(), generalized to any class name.
+// This is what surfaces the charger attach type (DCP / Apple 2.4A), the
+// Type-C controller details and the wireless charging hub (Qi / MagSafe)
+// data that the app sandbox filters out. Output goes to the run log with a
+// [CPROBE] prefix; run once per charger type and diff the dumps.
+// ---------------------------------------------------------------------------
+
+static const char *g_charger_probe_classes[] = {
+    "AppleMuxController",          // Lightning/USB-C mux: DCP / Apple 2.4A / CDP
+    "AppleARMPMUCharger",          // PMU charger IC, charger type detection
+    "AppleUSBTypeCDetails",        // Type-C controller details (PD side)
+    "AppleTypeCDetect",
+    "AppleUSBTypeCPortManager",
+    "AppleWCH",                    // wireless charging hub (Qi / MagSafe)
+    "AppleWirelessChargingNode",
+    "AppleSLM",
+    "IOPMPowerSource",             // base class; matches AppleSmartBattery too
+};
+
+static NSDictionary *charger_probe_props_springboard_locked(const char *className)
+{
+    uint64_t name = r_alloc_str(className);
+    if (!name) return nil;
+    uint64_t matching = r_dlsym_call(R_TIMEOUT, "IOServiceMatching", name, 0, 0, 0, 0, 0, 0, 0);
+    BOOL ok = r_last_call_ok();
+    r_free(name);
+    if (!ok || !matching) return nil;
+    uint32_t service = (uint32_t)r_dlsym_call(R_TIMEOUT, "IOServiceGetMatchingService", 0, matching, 0, 0, 0, 0, 0, 0);
+    if (!r_last_call_ok() || !service) return nil;
+    NSDictionary *result = nil;
+    uint64_t out = r_dlsym_call(R_TIMEOUT, "calloc", 1, 8, 0, 0, 0, 0, 0, 0);
+    if (r_last_call_ok() && out) {
+        uint32_t kr = (uint32_t)r_dlsym_call(R_TIMEOUT, "IORegistryEntryCreateCFProperties", service, out, 0, 0, 0, 0, 0, 0);
+        uint64_t props = 0;
+        if (r_last_call_ok() && kr == 0 && remote_read(out, &props, sizeof(props)) && props) {
+            // kCFPropertyListBinaryFormat_v1_0 = 200
+            uint64_t data = r_dlsym_call(R_TIMEOUT, "CFPropertyListCreateData", 0, props, 200, 0, 0, 0, 0, 0);
+            if (r_last_call_ok() && data) {
+                uint64_t length = r_dlsym_call(R_TIMEOUT, "CFDataGetLength", data, 0, 0, 0, 0, 0, 0, 0);
+                uint64_t bytes = r_last_call_ok() && length > 0 && length < 8 * 1024 * 1024
+                    ? r_dlsym_call(R_TIMEOUT, "CFDataGetBytePtr", data, 0, 0, 0, 0, 0, 0, 0) : 0;
+                if (r_last_call_ok() && bytes) {
+                    NSMutableData *local = [NSMutableData dataWithLength:(NSUInteger)length];
+                    if (remote_read(bytes, local.mutableBytes, length)) {
+                        id plist = [NSPropertyListSerialization propertyListWithData:local options:0 format:NULL error:nil];
+                        if ([plist isKindOfClass:NSDictionary.class]) result = plist;
+                    }
+                }
+                r_dlsym_call(R_TIMEOUT, "CFRelease", data, 0, 0, 0, 0, 0, 0, 0);
+            }
+            r_dlsym_call(R_TIMEOUT, "CFRelease", props, 0, 0, 0, 0, 0, 0, 0);
+        }
+        r_dlsym_call(R_TIMEOUT, "free", out, 0, 0, 0, 0, 0, 0, 0);
+    }
+    r_dlsym_call(R_TIMEOUT, "IOObjectRelease", service, 0, 0, 0, 0, 0, 0, 0);
+    return result;
+}
+
+static void charger_probe_dump_via_springboard_locked(void)
+{
+    printf("[CPROBE] ===== ChargerProbe (via SpringBoard session) =====\n");
+    if (!g_springboard_rc_ready) {
+        printf("[CPROBE] no open SpringBoard session — run a tweaks apply first, then reopen System Info.\n");
+        return;
+    }
+    for (size_t i = 0; i < sizeof(g_charger_probe_classes) / sizeof(g_charger_probe_classes[0]); i++) {
+        printf("[CPROBE] reading %s ...\n", g_charger_probe_classes[i]);
+        NSDictionary *props = nil;
+        @try {
+            props = charger_probe_props_springboard_locked(g_charger_probe_classes[i]);
+        } @catch (NSException *e) {
+            printf("[CPROBE]   exception: %s\n", e.reason ? e.reason.UTF8String : "?");
+            continue;
+        }
+        if (!props) {
+            printf("[CPROBE] -- %s: no instances / not readable --\n", g_charger_probe_classes[i]);
+            continue;
+        }
+        printf("[CPROBE] == %s ==\n", g_charger_probe_classes[i]);
+        NSString *s = nil;
+        @try {
+            NSData *xml = [NSPropertyListSerialization dataWithPropertyList:props
+                                                                     format:NSPropertyListXMLFormat_v1_0
+                                                                     options:0
+                                                                       error:nil];
+            if (xml) s = [[NSString alloc] initWithData:xml encoding:NSUTF8StringEncoding];
+        } @catch (NSException *e) {
+            s = props.description;
+        }
+        if (!s) s = props.description;
+        if (s.length > 65536) {
+            s = [[s substringToIndex:65536] stringByAppendingString:@"\n... (truncated at 64KB)"];
+            printf("[CPROBE]   (node output truncated at 64KB)\n");
+        }
+        printf("%s\n", s.UTF8String);
+    }
+    printf("[CPROBE] ===== ChargerProbe done (run once per charger type and diff) =====\n");
+}
+
+
 void settings_battery_info_async(BOOL allowFullExploit,
                                  void (^completion)(NSDictionary *battery, NSString *source, NSString *message))
 {
@@ -7952,6 +8056,7 @@ void settings_battery_info_async(BOOL allowFullExploit,
                                 message = @"SpringBoard could not be reached.";
                             } else {
                                 battery = settings_battery_props_springboard_locked();
+                                charger_probe_dump_via_springboard_locked();
                                 if (!battery) message = @"The battery information could not be read. Check the log.";
                                 if (opened && !settings_has_persistent_springboard_remote_call_user() && g_springboard_rc_ready)
                                     settings_destroy_springboard_remote_call_locked_internal_ex("battery info", YES, YES);

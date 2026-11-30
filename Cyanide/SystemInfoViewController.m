@@ -6,6 +6,7 @@
 #import "SystemInfoViewController.h"
 #import "SettingsViewController.h"
 #import "installer/MainTabBarController.h"
+#import "Localization/CyanideLanguage.h"   // ChargerProbe: Charger row text
 #import <fts.h>
 #import <sys/mount.h>
 #import <sys/stat.h>
@@ -408,9 +409,12 @@ static NSString * const kSIAppSortKey = @"SystemInfoAppSort";
         } else {
             kind = @"Connected; protocol unknown";
         }
-        [rows addObject:@[ @"Charger", kind ]];
+        // Translated here rather than left to the global UILabel swizzle:
+        // these rows go through UIListContentConfiguration. English strings
+        // stay as built; zh-Hans entries live in Localization-zh-Hans.plist.
+        [rows addObject:@[ CyanideLocalized(@"Charger"), CyanideLocalized(kind) ]];
     } else if (external.boolValue || charging.boolValue) {
-        [rows addObject:@[ @"Charger", @"Connected, but adapter data needs the SpringBoard read — run a tweaks apply, then reopen this page." ]];
+        [rows addObject:@[ CyanideLocalized(@"Charger"), CyanideLocalized(@"Connected, but adapter data needs the SpringBoard read — run a tweaks apply, then reopen this page.") ]];
     }
 
     self.batteryRows = rows;

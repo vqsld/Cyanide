@@ -363,6 +363,56 @@ static NSString * const kSIAppSortKey = @"SystemInfoAppSort";
     NSNumber *charging = num(@"IsCharging"), *external = num(@"ExternalConnected");
     if (charging != nil || external != nil)
         [rows addObject:@[ @"Power", charging.boolValue ? @"Charging" : external.boolValue ? @"Connected, not charging" : @"On battery" ]];
+
+    // ChargerProbe: charger protocol identity from AdapterDetails. Measured
+    // mapping (iPhone14,6 / iOS 17.7): AdapterID 8 = DCP 1A, 4 = DCP 2.1A,
+    // 5 = Apple 2.4A; IsWireless = wireless (profile read from measured
+    // power, see below); PD is heuristic (AdapterVoltage > 5 V or a
+    // non-"usb brick" description) until a wired PD sample confirms it.
+    NSDictionary *ad = [b[@"AdapterDetails"] isKindOfClass:NSDictionary.class] ? b[@"AdapterDetails"] : nil;
+    if (ad) {
+        BOOL wireless = [ad[@"IsWireless"] boolValue];
+        long watts = [ad[@"Watts"] isKindOfClass:NSNumber.class] ? [ad[@"Watts"] longValue] : 0;
+        long volt = [ad[@"AdapterVoltage"] isKindOfClass:NSNumber.class] ? [ad[@"AdapterVoltage"] longValue] : 0;
+        long cur = [ad[@"Current"] isKindOfClass:NSNumber.class] ? [ad[@"Current"] longValue] : 0;
+        long aid = [ad[@"AdapterID"] isKindOfClass:NSNumber.class] ? [ad[@"AdapterID"] longValue] : -1;
+        NSString *desc = [ad[@"Description"] isKindOfClass:NSString.class] ? ad[@"Description"] : @"";
+        NSString *kind;
+        if (wireless) {
+            // AdapterDetails only holds the negotiated baseline for wireless
+            // pads and does not change when the pad runs its 7.5 W profile, so
+            // the profile is read from the measured power into the battery.
+            // Samples: 5 W pad = 1283 mA @ 4.06 V (5.2 W), 7.5 W pad = 1648 mA
+            // @ 4.03 V (6.6 W). 5.9 W sits between the two; tighten it once
+            // more pads have been sampled.
+            NSNumber *wv = num(@"Voltage");
+            double intoBattery = (voltage.doubleValue / 1000.0) * (amps.doubleValue / 1000.0);
+            if (wv != nil && amps.doubleValue > 0) {
+                kind = [NSString stringWithFormat:@"Qi wireless — %@ (%.1f W into battery, %.2f V / %d mA; pad reports %@ W)",
+                        intoBattery >= 5.9 ? @"≈7.5 W" : @"≈5 W",
+                        intoBattery, wv.doubleValue / 1000.0, amps.intValue, @(watts)];
+            } else {
+                kind = [NSString stringWithFormat:@"Qi wireless — connected, not charging (pad reports %@ W)", @(watts)];
+            }
+        } else if (volt > 5000 || (watts > 0 && ![desc isEqualToString:@"usb brick"])) {
+            kind = [NSString stringWithFormat:@"USB-PD fast charge — %@ W (%@ mV / %@ mA)",
+                    @(watts), @(volt), @(cur)];
+        } else if (aid == 8) {
+            kind = @"USB DCP — 5 V / 1 A (plain USB brick)";
+        } else if (aid == 4) {
+            kind = @"USB DCP — 5 V / 2.1 A";
+        } else if (aid == 5) {
+            kind = @"Apple 2.4A — 5 V / 2.4 A";
+        } else if (watts > 0) {
+            kind = [NSString stringWithFormat:@"USB legacy (AdapterID %ld) — %@ W", aid, @(watts)];
+        } else {
+            kind = @"Connected; protocol unknown";
+        }
+        [rows addObject:@[ @"Charger", kind ]];
+    } else if (external.boolValue || charging.boolValue) {
+        [rows addObject:@[ @"Charger", @"Connected, but adapter data needs the SpringBoard read — run a tweaks apply, then reopen this page." ]];
+    }
+
     self.batteryRows = rows;
     self.batteryStatus = rows.count ? [NSString stringWithFormat:@"Read from AppleSmartBattery in %@.", source]
                                     : @"The battery driver returned no values.";

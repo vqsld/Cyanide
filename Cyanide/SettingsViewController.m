@@ -7930,37 +7930,52 @@ static NSDictionary *settings_battery_props_springboard_locked(void)
 
 
 // ---------------------------------------------------------------------------
-// ChargerProbe: dump every charger-related IORegistry node through the open
-// SpringBoard session — the same read path as
-// settings_battery_props_springboard_locked(), generalized to any class name.
-// This is what surfaces the charger attach type (DCP / Apple 2.4A), the
-// Type-C controller details and the wireless charging hub (Qi / MagSafe)
-// data that the app sandbox filters out. Output goes to the run log with a
-// [CPROBE] prefix; run once per charger type and diff the dumps.
+// ChargerProbe: charger data through the open SpringBoard session — the same
+// read path as settings_battery_props_springboard_locked(), generalized to
+// any IORegistry entry. Output goes to the run log with a [CPROBE] prefix.
+//
+// What the samples showed (iPhone14,6 / iOS 17.7): the wired protocols are
+// all in IOPMPowerSource's AdapterDetails (AdapterID 8 = DCP 1A, 4 = DCP
+// 2.1A, 5 = Apple 2.4A). For wireless, AdapterDetails only holds the
+// negotiated baseline ("baseline arcas", 5 W) and does not change when the
+// pad runs its 7.5 W profile. The class names are therefore no longer
+// guessed: the IOService plane is walked, every class matching a
+// charger/wireless keyword is listed, and the first node of each is dumped.
 // ---------------------------------------------------------------------------
 
-static const char *g_charger_probe_classes[] = {
-    "AppleMuxController",          // Lightning/USB-C mux: DCP / Apple 2.4A / CDP
-    "AppleARMPMUCharger",          // PMU charger IC, charger type detection
-    "AppleUSBTypeCDetails",        // Type-C controller details (PD side)
-    "AppleTypeCDetect",
-    "AppleUSBTypeCPortManager",
-    "AppleWCH",                    // wireless charging hub (Qi / MagSafe)
-    "AppleWirelessChargingNode",
-    "AppleSLM",
-    "IOPMPowerSource",             // base class; matches AppleSmartBattery too
+#define CPROBE_MAX_CLASS 256
+#define CPROBE_MAX_NODES 12
+#define CPROBE_NODE_LIMIT 16384
+#define CPROBE_MAX_ENTRIES 4000
+// Seconds between two registry scans (the scan is thousands of remote calls).
+#define CPROBE_SCAN_INTERVAL 300
+
+static const char *g_charger_probe_keywords[] = {
+    "charg", "wireless", "wch", "arcas", "magsafe",
 };
 
-static NSDictionary *charger_probe_props_springboard_locked(const char *className)
+// Case-insensitive substring match.
+static BOOL charger_probe_ci_contains(const char *hay, const char *needle)
 {
-    uint64_t name = r_alloc_str(className);
-    if (!name) return nil;
-    uint64_t matching = r_dlsym_call(R_TIMEOUT, "IOServiceMatching", name, 0, 0, 0, 0, 0, 0, 0);
-    BOOL ok = r_last_call_ok();
-    r_free(name);
-    if (!ok || !matching) return nil;
-    uint32_t service = (uint32_t)r_dlsym_call(R_TIMEOUT, "IOServiceGetMatchingService", 0, matching, 0, 0, 0, 0, 0, 0);
-    if (!r_last_call_ok() || !service) return nil;
+    if (!hay || !needle || !needle[0]) return NO;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nl) return YES;
+    }
+    return NO;
+}
+
+static BOOL charger_probe_class_wanted(const char *className)
+{
+    for (size_t k = 0; k < sizeof(g_charger_probe_keywords) / sizeof(g_charger_probe_keywords[0]); k++)
+        if (charger_probe_ci_contains(className, g_charger_probe_keywords[k])) return YES;
+    return NO;
+}
+
+static NSDictionary *charger_probe_props_for_service(uint32_t service)
+{
     NSDictionary *result = nil;
     uint64_t out = r_dlsym_call(R_TIMEOUT, "calloc", 1, 8, 0, 0, 0, 0, 0, 0);
     if (r_last_call_ok() && out) {
@@ -7986,10 +8001,168 @@ static NSDictionary *charger_probe_props_springboard_locked(const char *classNam
         }
         r_dlsym_call(R_TIMEOUT, "free", out, 0, 0, 0, 0, 0, 0, 0);
     }
-    r_dlsym_call(R_TIMEOUT, "IOObjectRelease", service, 0, 0, 0, 0, 0, 0, 0);
     return result;
 }
 
+static void charger_probe_print_node(const char *className, NSDictionary *props)
+{
+    printf("[CPROBE] == %s ==\n", className);
+    NSString *s = nil;
+    @try {
+        NSData *xml = [NSPropertyListSerialization dataWithPropertyList:props
+                                                                 format:NSPropertyListXMLFormat_v1_0
+                                                                 options:0
+                                                                   error:nil];
+        if (xml) s = [[NSString alloc] initWithData:xml encoding:NSUTF8StringEncoding];
+    } @catch (NSException *e) {
+        s = props.description;
+    }
+    if (!s) s = props.description;
+    if (s.length > CPROBE_NODE_LIMIT) {
+        s = [[s substringToIndex:CPROBE_NODE_LIMIT] stringByAppendingString:@"\n... (truncated)"];
+        printf("[CPROBE]   (node output truncated)\n");
+    }
+    printf("%s\n", s.UTF8String);
+}
+
+// Class of an IORegistry entry, read from its IOObjectClass property.
+// Returns NO when the entry has no readable class string.
+static BOOL charger_probe_class_of_entry(uint32_t entry, uint64_t key, uint64_t buf, char *out)
+{
+    out[0] = 0;
+    uint64_t cls = r_dlsym_call(R_TIMEOUT, "IORegistryEntryCreateCFProperty", entry, key, 0, 0, 0, 0, 0, 0);
+    if (!r_last_call_ok() || !cls) return NO;
+    // kCFStringEncodingUTF8 = 0x08000100
+    uint64_t typeID = r_dlsym_call(R_TIMEOUT, "CFGetTypeID", cls, 0, 0, 0, 0, 0, 0, 0);
+    uint64_t strTypeID = r_dlsym_call(R_TIMEOUT, "CFStringGetTypeID", 0, 0, 0, 0, 0, 0, 0, 0);
+    BOOL isStr = r_last_call_ok() && typeID == strTypeID;
+    if (isStr) {
+        uint64_t got = r_dlsym_call(R_TIMEOUT, "CFStringGetCString", cls, buf, CPROBE_MAX_CLASS, 0x08000100, 0, 0, 0, 0);
+        if (!r_last_call_ok() || !(got & 0xff) || !remote_read(buf, out, CPROBE_MAX_CLASS)) {
+            out[0] = 0;
+            isStr = NO;
+        }
+        out[CPROBE_MAX_CLASS - 1] = 0;
+    }
+    r_dlsym_call(R_TIMEOUT, "CFRelease", cls, 0, 0, 0, 0, 0, 0, 0);
+    return isStr && out[0] != 0;
+}
+
+// Walks the IOService plane in SpringBoard: lists every class with its
+// instance count, then dumps the first node of each class matching a keyword.
+// Caller holds settings_rc_lock() and has checked g_springboard_rc_ready.
+static void charger_probe_scan_via_springboard_locked(void)
+{
+    printf("[CPROBE] ===== registry scan (IOService plane, via SpringBoard session) =====\n");
+    uint64_t plane = r_alloc_str("IOService");
+    uint64_t keyName = r_alloc_str("IOObjectClass");
+    uint64_t outPtr = r_dlsym_call(R_TIMEOUT, "calloc", 1, 8, 0, 0, 0, 0, 0, 0);
+    uint32_t iterator = 0;
+    if (plane && keyName && outPtr && r_last_call_ok()) {
+        // kIORegistryIterateRecursively = 1
+        uint32_t kr = (uint32_t)r_dlsym_call(R_TIMEOUT, "IORegistryIteratorCreate", 0, plane, 1, outPtr, 0, 0, 0, 0);
+        if (r_last_call_ok() && kr == 0) {
+            if (!remote_read(outPtr, &iterator, sizeof(iterator))) iterator = 0;
+        }
+    }
+    uint64_t key = 0, buf = 0;
+    if (iterator) {
+        key = r_dlsym_call(R_TIMEOUT, "CFStringCreateWithCString", 0, keyName, 0x08000100, 0, 0, 0, 0, 0);
+        if (!r_last_call_ok()) key = 0;
+        buf = r_dlsym_call(R_TIMEOUT, "malloc", CPROBE_MAX_CLASS, 0, 0, 0, 0, 0, 0, 0);
+        if (!r_last_call_ok()) buf = 0;
+    }
+    if (iterator && key && buf) {
+        NSMutableDictionary *counts = [NSMutableDictionary dictionary];
+        NSMutableDictionary *first = [NSMutableDictionary dictionary];   // class -> kept entry handle
+        NSMutableArray *order = [NSMutableArray array];                    // first-seen order
+        NSUInteger total = 0;
+        while (total < CPROBE_MAX_ENTRIES) {
+            uint32_t entry = (uint32_t)r_dlsym_call(R_TIMEOUT, "IOIteratorNext", iterator, 0, 0, 0, 0, 0, 0, 0);
+            if (!r_last_call_ok()) {
+                printf("[CPROBE] iterator step failed after %lu entries\n", (unsigned long)total);
+                break;
+            }
+            if (!entry) break;
+            total++;
+            char cls[CPROBE_MAX_CLASS];
+            if (!charger_probe_class_of_entry(entry, key, buf, cls)) {
+                r_dlsym_call(R_TIMEOUT, "IOObjectRelease", entry, 0, 0, 0, 0, 0, 0, 0);
+                continue;
+            }
+            NSString *name = [NSString stringWithUTF8String:cls];
+            NSNumber *n = counts[name];
+            counts[name] = @(n ? n.unsignedIntValue + 1 : 1);
+            if (!n) [order addObject:name];
+            if (!n && first.count < CPROBE_MAX_NODES && charger_probe_class_wanted(cls)) {
+                first[name] = @(entry);   // released after the dump below
+            } else {
+                r_dlsym_call(R_TIMEOUT, "IOObjectRelease", entry, 0, 0, 0, 0, 0, 0, 0);
+            }
+        }
+        if (total >= CPROBE_MAX_ENTRIES) printf("[CPROBE] stopped at %d entries\n", CPROBE_MAX_ENTRIES);
+        printf("[CPROBE] %lu entries, %lu distinct classes\n", (unsigned long)total, (unsigned long)order.count);
+        printf("[CPROBE] all classes: %s\n", [order componentsJoinedByString:@", "].UTF8String);
+        printf("[CPROBE] classes matching a keyword:\n");
+        for (NSString *name in order) {
+            if (charger_probe_class_wanted(name.UTF8String))
+                printf("[CPROBE]   %s x%u\n", name.UTF8String, [counts[name] unsignedIntValue]);
+        }
+        for (NSString *name in order) {
+            NSNumber *handle = first[name];
+            if (!handle) continue;
+            uint32_t entry = (uint32_t)handle.unsignedIntValue;
+            NSDictionary *props = nil;
+            @try {
+                props = charger_probe_props_for_service(entry);
+            } @catch (NSException *e) {
+                printf("[CPROBE]   exception: %s\n", e.reason ? e.reason.UTF8String : "?");
+            }
+            if (props) charger_probe_print_node(name.UTF8String, props);
+            else printf("[CPROBE] -- %s: not readable --\n", name.UTF8String);
+            r_dlsym_call(R_TIMEOUT, "IOObjectRelease", entry, 0, 0, 0, 0, 0, 0, 0);
+        }
+    } else {
+        printf("[CPROBE] scan unavailable: the registry iterator could not be created.\n");
+    }
+    if (iterator) r_dlsym_call(R_TIMEOUT, "IOObjectRelease", iterator, 0, 0, 0, 0, 0, 0, 0);
+    if (key) r_dlsym_call(R_TIMEOUT, "CFRelease", key, 0, 0, 0, 0, 0, 0, 0);
+    if (buf) r_dlsym_call(R_TIMEOUT, "free", buf, 0, 0, 0, 0, 0, 0, 0);
+    if (outPtr) r_dlsym_call(R_TIMEOUT, "free", outPtr, 0, 0, 0, 0, 0, 0, 0);
+    if (plane) r_free(plane);
+    if (keyName) r_free(keyName);
+    printf("[CPROBE] ===== registry scan done =====\n");
+}
+
+static NSTimeInterval g_charger_probe_last_scan = 0;
+
+// The scan is thousands of remote calls, so it runs on its own queue after the
+// battery values have been handed to the UI, and at most every
+// CPROBE_SCAN_INTERVAL seconds.
+static void charger_probe_scan_async(void)
+{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @synchronized (settings_rc_lock()) {
+            if (!g_springboard_rc_ready) {
+                printf("[CPROBE] registry scan skipped: no persistent SpringBoard session (run a tweaks apply first).\n");
+                return;
+            }
+            NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+            if (now - g_charger_probe_last_scan < CPROBE_SCAN_INTERVAL) {
+                printf("[CPROBE] registry scan skipped: last one was less than %d s ago.\n", CPROBE_SCAN_INTERVAL);
+                return;
+            }
+            g_charger_probe_last_scan = now;
+            @try {
+                charger_probe_scan_via_springboard_locked();
+            } @catch (NSException *e) {
+                printf("[CPROBE] scan exception: %s\n", e.reason ? e.reason.UTF8String : "?");
+            }
+        }
+    });
+}
+
+// The per-charger sample: IOPMPowerSource, where AdapterDetails lives.
 static void charger_probe_dump_via_springboard_locked(void)
 {
     printf("[CPROBE] ===== ChargerProbe (via SpringBoard session) =====\n");
@@ -7997,38 +8170,33 @@ static void charger_probe_dump_via_springboard_locked(void)
         printf("[CPROBE] no open SpringBoard session — run a tweaks apply first, then reopen System Info.\n");
         return;
     }
-    for (size_t i = 0; i < sizeof(g_charger_probe_classes) / sizeof(g_charger_probe_classes[0]); i++) {
-        printf("[CPROBE] reading %s ...\n", g_charger_probe_classes[i]);
-        NSDictionary *props = nil;
+    uint64_t name = r_alloc_str("IOPMPowerSource");
+    uint32_t service = 0;
+    if (name) {
+        uint64_t matching = r_dlsym_call(R_TIMEOUT, "IOServiceMatching", name, 0, 0, 0, 0, 0, 0, 0);
+        BOOL ok = r_last_call_ok();
+        r_free(name);
+        if (ok && matching) {
+            service = (uint32_t)r_dlsym_call(R_TIMEOUT, "IOServiceGetMatchingService", 0, matching, 0, 0, 0, 0, 0, 0);
+            if (!r_last_call_ok()) service = 0;
+        }
+    }
+    NSDictionary *props = nil;
+    if (service) {
         @try {
-            props = charger_probe_props_springboard_locked(g_charger_probe_classes[i]);
+            props = charger_probe_props_for_service(service);
         } @catch (NSException *e) {
             printf("[CPROBE]   exception: %s\n", e.reason ? e.reason.UTF8String : "?");
-            continue;
         }
-        if (!props) {
-            printf("[CPROBE] -- %s: no instances / not readable --\n", g_charger_probe_classes[i]);
-            continue;
-        }
-        printf("[CPROBE] == %s ==\n", g_charger_probe_classes[i]);
-        NSString *s = nil;
-        @try {
-            NSData *xml = [NSPropertyListSerialization dataWithPropertyList:props
-                                                                     format:NSPropertyListXMLFormat_v1_0
-                                                                     options:0
-                                                                       error:nil];
-            if (xml) s = [[NSString alloc] initWithData:xml encoding:NSUTF8StringEncoding];
-        } @catch (NSException *e) {
-            s = props.description;
-        }
-        if (!s) s = props.description;
-        if (s.length > 65536) {
-            s = [[s substringToIndex:65536] stringByAppendingString:@"\n... (truncated at 64KB)"];
-            printf("[CPROBE]   (node output truncated at 64KB)\n");
-        }
-        printf("%s\n", s.UTF8String);
     }
-    printf("[CPROBE] ===== ChargerProbe done (run once per charger type and diff) =====\n");
+    if (props) {
+        charger_probe_print_node("IOPMPowerSource", props);
+    } else {
+        printf("[CPROBE] -- IOPMPowerSource: no instances / not readable --\n");
+    }
+    if (service) r_dlsym_call(R_TIMEOUT, "IOObjectRelease", service, 0, 0, 0, 0, 0, 0, 0);
+    printf("[CPROBE] ===== ChargerProbe done =====\n");
+    printf("[CPROBE] registry scan queued (at most one every %d s; output follows below).\n", CPROBE_SCAN_INTERVAL);
 }
 
 
@@ -8048,6 +8216,7 @@ void settings_battery_info_async(BOOL allowFullExploit,
             } else if (!settings_try_claim_actions_lock("System Info", "[SYSINFO] Another action is already running.")) {
                 message = @"Another action is already running. Try again when it has finished.";
             } else {
+                BOOL scanWhenDone = NO;
                 @try {
                     if (settings_daemons_kernel_ready(allowFullExploit, &message)) {
                         @synchronized (settings_rc_lock()) {
@@ -8057,6 +8226,7 @@ void settings_battery_info_async(BOOL allowFullExploit,
                             } else {
                                 battery = settings_battery_props_springboard_locked();
                                 charger_probe_dump_via_springboard_locked();
+                                scanWhenDone = YES;
                                 if (!battery) message = @"The battery information could not be read. Check the log.";
                                 if (opened && !settings_has_persistent_springboard_remote_call_user() && g_springboard_rc_ready)
                                     settings_destroy_springboard_remote_call_locked_internal_ex("battery info", YES, YES);
@@ -8066,6 +8236,9 @@ void settings_battery_info_async(BOOL allowFullExploit,
                 } @finally {
                     settings_release_actions_lock();
                 }
+                // After the lock and the actions claim are gone, so the scan
+                // never delays the battery values reaching the UI.
+                if (scanWhenDone) charger_probe_scan_async();
             }
         }
         printf("[SYSINFO] battery via %s: %s\n", source.UTF8String,

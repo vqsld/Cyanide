@@ -6,6 +6,30 @@
 	<array>
 		<dict>
 			<key>pattern</key>
+			<string>^Qi wireless — (≈[0-9.]+ W) \(([0-9.]+) W into battery, ([0-9.]+) V / ([0-9]+) mA; pad reports ([0-9]+) W\)$</string>
+			<key>template</key>
+			<string>Qi 无线充电 — $1（电池端 $2 W，$3 V / $4 mA；充电板上报 $5 W）</string>
+		</dict>
+		<dict>
+			<key>pattern</key>
+			<string>^Qi wireless — connected, not charging \(pad reports ([0-9]+) W\)$</string>
+			<key>template</key>
+			<string>Qi 无线充电 — 已连接，未充电（充电板上报 $1 W）</string>
+		</dict>
+		<dict>
+			<key>pattern</key>
+			<string>^USB-PD fast charge — ([0-9]+) W \(([0-9]+) mV / ([0-9]+) mA\)$</string>
+			<key>template</key>
+			<string>USB-PD 快充 — $1 W（$2 mV / $3 mA）</string>
+		</dict>
+		<dict>
+			<key>pattern</key>
+			<string>^USB legacy \(AdapterID (-?[0-9]+)\) — ([0-9]+) W$</string>
+			<key>template</key>
+			<string>USB 传统协议（AdapterID $1）— $2 W</string>
+		</dict>
+		<dict>
+			<key>pattern</key>
 			<string>^No jailbreak required · v(.+)$</string>
 			<key>template</key>
 			<string>无需越狱 · v$1</string>
@@ -85,6 +109,14 @@
 	</array>
 	<key>strings</key>
 	<dict>
+		<key>Charger</key>
+		<string>充电器</string>
+		<key>USB DCP — 5 V / 1 A (plain USB brick)</key>
+		<string>USB DCP — 5 V / 1 A（普通充电头）</string>
+		<key>Connected; protocol unknown</key>
+		<string>已连接；协议未知</string>
+		<key>Connected, but adapter data needs the SpringBoard read — run a tweaks apply, then reopen this page.</key>
+		<string>已连接，但读取充电器数据需要 SpringBoard 会话：先应用一次 tweaks，再重新打开本页。</string>
 		<key>Invalid request.</key>
 		<string>无效的请求。</string>
 		<key>Another Location Services request came first.</key>
